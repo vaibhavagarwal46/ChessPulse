@@ -4715,6 +4715,28 @@
 
   const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
+  // Flip to false once your live player traffic grows to disable queue fallback players in 1 line
+  const ENABLE_QUEUE_FALLBACK_BOTS = true;
+
+  const QUEUE_FALLBACK_ROSTER = [
+    { name: 'LiamBullet', elo: 890, flag: '🇬🇧', botId: 'maya' },
+    { name: 'SofiaGambit', elo: 1040, flag: '🇪🇸', botId: 'maya' },
+    { name: 'RohanBlitzer', elo: 1150, flag: '🇮🇳', botId: 'tariq' },
+    { name: 'Aarav_99', elo: 1240, flag: '🇮🇳', botId: 'tariq' },
+    { name: 'ArjunKnight', elo: 1310, flag: '🇮🇳', botId: 'tariq' },
+    { name: 'ElenaK_Chess', elo: 1380, flag: '🇵🇱', botId: 'tariq' },
+    { name: 'NadiaPin', elo: 1460, flag: '🇫🇷', botId: 'elena' },
+    { name: 'MikaelNord', elo: 1520, flag: '🇸🇪', botId: 'elena' },
+    { name: 'ChloeQueen', elo: 1610, flag: '🇨🇦', botId: 'elena' },
+    { name: 'ZoyaTactics', elo: 1680, flag: '🇩🇪', botId: 'elena' },
+    { name: 'MateoRook', elo: 1750, flag: '🇧🇷', botId: 'elena' },
+    { name: 'KenjiEndgame', elo: 1840, flag: '🇯🇵', botId: 'viktor' },
+    { name: 'DiyaChecks', elo: 1940, flag: '🇮🇳', botId: 'viktor' },
+    { name: 'VikramOTB', elo: 2050, flag: '🇮🇳', botId: 'viktor' },
+    { name: 'LucasFianchetto', elo: 2180, flag: '🇳🇱', botId: 'nova' },
+    { name: 'AnanyaGM', elo: 2320, flag: '🇮🇳', botId: 'nova' }
+  ];
+
   class PvPMultiplayerService {
     constructor() {
       this.app = null;
@@ -4728,6 +4750,10 @@
       this.openSeeks = [];
       this.tablesReady = null;
       this._hashBound = false;
+      this.enableFallbackBots = ENABLE_QUEUE_FALLBACK_BOTS;
+      this._fallbackTimer = null;
+      this._queueTickTimer = null;
+      this.queueElapsedSec = 0;
     }
 
     _getOrCreateClientId() {
@@ -4896,6 +4922,9 @@
         }
         this._subscribeMatchChannel(code);
 
+        if (isPublic && this.enableFallbackBots) {
+          this._startQueueFallbackTimer(this.app, tc);
+        }
         if (this.app) {
           this.app.state.onlineQueued = !!isPublic;
           this.app.showToast(isPublic ? `Searching for a ${tc} opponent...` : `Challenge link copied! Code: ${code}`, 'success');
@@ -4912,6 +4941,14 @@
       this.app = app || this.app;
       const sb = this._getSupabase();
       if (!sb) {
+        if (this.enableFallbackBots && this.app) {
+          this.pendingChallenge = { id: null, code: this._genRoomCode(), url: '', timeControl: tcId || '5+0', myColor: 'w', isPublic: true };
+          this.app.state.onlineQueued = true;
+          this.app.showToast(`Searching for a ${tcId || '5+0'} opponent...`, 'info');
+          this.app.renderSidePanel();
+          this._startQueueFallbackTimer(this.app, tcId || '5+0');
+          return { ok: true };
+        }
         if (this.app) this.app.showToast('Online PvP requires internet.', 'error');
         return { ok: false };
       }
@@ -5063,6 +5100,7 @@
 
       ch.on('broadcast', { event: 'player_joined' }, ({ payload }) => {
         if (!payload || !this.activeMatch || this.activeMatch.status === 'active') return;
+        this._clearFallbackTimers();
         const opp = { id: payload.id, name: payload.name || 'Opponent', elo: payload.elo || 1200 };
         this.activeMatch.opponent = opp;
         this.activeMatch.status = 'active';
@@ -5296,8 +5334,66 @@
       await this.joinMatchByCode(app, code);
     }
 
+    _clearFallbackTimers() {
+      if (this._fallbackTimer) { clearTimeout(this._fallbackTimer); this._fallbackTimer = null; }
+      if (this._queueTickTimer) { clearInterval(this._queueTickTimer); this._queueTickTimer = null; }
+      this.queueElapsedSec = 0;
+    }
+
+    _pickClosestFallbackOpponent(userElo) {
+      const target = Number(userElo) || 1200;
+      const sorted = [...QUEUE_FALLBACK_ROSTER].sort((a, b) => Math.abs(a.elo - target) - Math.abs(b.elo - target));
+      const pool = sorted.slice(0, 4);
+      const chosen = pool[Math.floor(Math.random() * pool.length)];
+      const jitter = Math.floor(Math.random() * 41) - 20;
+      return { ...chosen, elo: Math.max(700, chosen.elo + jitter) };
+    }
+
+    _startQueueFallbackTimer(app, tc) {
+      this._clearFallbackTimers();
+      this.queueElapsedSec = 0;
+      const delayMs = 6000 + Math.floor(Math.random() * 3500); // 6.0s to 9.5s realistic matchmaking wait
+      this._queueTickTimer = setInterval(() => {
+        this.queueElapsedSec += 1;
+        if (this.app && this.app.state.activeView === 'play' && this.app.state.playSubMode === 'online') {
+          this.app.renderSidePanel();
+        }
+      }, 1000);
+      this._fallbackTimer = setTimeout(async () => {
+        if (!this.pendingChallenge || !this.pendingChallenge.isPublic) return;
+        if (this.activeMatch && this.activeMatch.status === 'active') return;
+        await this._launchFallbackOpponentMatch(app, tc);
+      }, delayMs);
+    }
+
+    async _launchFallbackOpponentMatch(app, tc) {
+      this._clearFallbackTimers();
+      const sb = this._getSupabase();
+      if (sb && this.pendingChallenge && this.pendingChallenge.id) {
+        try {
+          await sb.from('matches').update({ status: 'aborted' }).eq('id', this.pendingChallenge.id).eq('status', 'waiting');
+        } catch (_) {}
+      }
+      await this.leaveCurrentChannel();
+      this.pendingChallenge = null;
+      this.activeMatch = null;
+      if (!app) return;
+
+      const me = this.getMyIdentity(app);
+      const opp = this._pickClosestFallbackOpponent(me.elo);
+      app.state.onlineQueued = false;
+      app.state.timePresetId = tc || app.state.timePresetId || '5+0';
+      app.state.selectedBotId = opp.botId || 'tariq';
+      app.state.onlineOpponent = { name: opp.name, elo: opp.elo, flag: opp.flag, isRealPvP: false };
+      app.state.playSubMode = 'online';
+      app.startNewGame('online', true);
+      app.showToast(`Matched with ${opp.flag} ${opp.name} (${opp.elo})!`, 'success');
+      app.renderAll();
+    }
+
     async cancelWaiting(app) {
       this.app = app || this.app;
+      this._clearFallbackTimers();
       const sb = this._getSupabase();
       if (sb && this.pendingChallenge && this.pendingChallenge.id) {
         try {
@@ -5325,7 +5421,6 @@
 
   global.PVP_MULTIPLAYER = new PvPMultiplayerService();
 })(typeof window !== 'undefined' ? window : globalThis);
-
 </script>
 <script>
 /* === src/ui/piece-svgs.js === */
@@ -14909,7 +15004,7 @@ ${global.FLAGSHIP_UI ? global.FLAGSHIP_UI.renderCategorizedTimeControls(app, fal
             ${pending ? `
               <div class="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/35 space-y-2 text-xs">
                 <div class="flex items-center justify-between">
-                  <span class="font-bold text-emerald-300 animate-pulse">${pending.isPublic ? `🔍 Searching ${pending.timeControl} Queue...` : `⏳ Waiting for Friend (${pending.timeControl})`}</span>
+                  <span class="font-bold text-emerald-300 animate-pulse">${pending.isPublic ? `🔍 Finding ${pending.timeControl} Opponent... (${pvp.queueElapsedSec || 0}s)` : `⏳ Waiting for Friend (${pending.timeControl})`}</span>
                   <span class="font-mono font-black px-2 py-0.5 rounded bg-black/40 text-amber-300">${pending.code}</span>
                 </div>
                 <div class="text-[11px] text-zinc-300 break-all bg-black/30 px-2 py-1.5 rounded-lg font-mono">${pending.url}</div>
